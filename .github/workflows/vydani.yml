@@ -1,0 +1,131 @@
+# Vydání Evidence modelů (macOS, Intel + Apple Silicon).
+#
+# Běží tady, protože veřejné repozitáře mají minuty na macOS zdarma. Zdrojový kód
+# si stáhne ze soukromého Spock89/evidence-modelu a nikam ho neukládá.
+#
+# Secrets v tomhle repozitáři:
+#   SOURCE_TOKEN                token jen se čtením obsahu Spock89/evidence-modelu
+#   TAURI_SIGNING_PRIVATE_KEY   podpisový klíč aktualizací (bez hesla)
+name: Vydání
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Větev nebo commit zdroje"
+        required: true
+        default: "main"
+      vydat:
+        description: "Vydat (jinak jen zkušební sestavení)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency: vydani
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      HAS_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+      REF: ${{ inputs.ref }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: Spock89/evidence-modelu
+          token: ${{ secrets.SOURCE_TOKEN }}
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Verze
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VYDAT: ${{ inputs.vydat }}
+        run: |
+          V=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Verze $V"
+          [ "$VYDAT" = "true" ] || exit 0
+          [ "$REF" = "main" ] || { echo "::error::Vydává se jen z větve main."; exit 1; }
+          [ "$HAS_KEY" = "true" ] || { echo "::error::Chybí TAURI_SIGNING_PRIVATE_KEY, aktualizace by nešla podepsat."; exit 1; }
+          if gh release view "v$V" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Verze $V už je vydaná."; exit 1
+          fi
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # výpis sestavení jde do souboru – log je veřejný a zdrojáky ne
+      - name: Závislosti
+        run: npm ci > "$RUNNER_TEMP/npm.log" 2>&1 || { tail -20 "$RUNNER_TEMP/npm.log"; exit 1; }
+
+      - name: Sestavení
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          ARGS=(--target universal-apple-darwin --bundles app,dmg)
+          if [ "$HAS_KEY" = "true" ]; then ARGS+=(--config '{"bundle":{"createUpdaterArtifacts":true}}'); fi
+          npx tauri build "${ARGS[@]}" > "$RUNNER_TEMP/build.log" 2>&1 || {
+            grep -E '^(error|Error)|failed|error TS' "$RUNNER_TEMP/build.log" | cut -c1-200 | tail -20
+            exit 1
+          }
+          echo "Sestaveno."
+
+      - name: Soubory k vydání
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          B=src-tauri/target/universal-apple-darwin/release/bundle
+          mkdir -p out
+          cp "$B"/dmg/*.dmg "out/Evidence-modelu_${VERSION}_universal.dmg"
+          [ "$HAS_KEY" = "true" ] || exit 0
+          TGZ=$(ls "$B"/macos/*.app.tar.gz | head -1)
+          cp "$TGZ" "out/Evidence-modelu_${VERSION}_universal.app.tar.gz"
+          awk 'NR==1{print;next} /^Ve verzi /{exit} {print}' RELEASE_NOTES.md > "$RUNNER_TEMP/release.md"
+          awk '/^Novinky ve verzi /{on=1} /^Ve verzi /{exit} on' RELEASE_NOTES.md > "$RUNNER_TEMP/notes.md"
+          SIG_FILE="$TGZ.sig" python3 - <<'PY'
+          import base64, datetime, json, os
+          v, repo, tmp = os.environ["VERSION"], os.environ["GITHUB_REPOSITORY"], os.environ["RUNNER_TEMP"]
+          sig = open(os.environ["SIG_FILE"]).read().strip()
+          pub = json.load(open("src-tauri/tauri.conf.json"))["plugins"]["updater"]["pubkey"]
+          # číslo klíče v podpisu musí odpovídat klíči v aplikaci, jinak by aktualizaci odmítla
+          key_id = lambda b64: base64.b64decode(base64.b64decode(b64).decode().splitlines()[1])[2:10]
+          if key_id(sig) != key_id(pub):
+              raise SystemExit("::error::Podpisový klíč nepatří k této aplikaci.")
+          url = f"https://github.com/{repo}/releases/download/v{v}/Evidence-modelu_{v}_universal.app.tar.gz"
+          p = {"signature": sig, "url": url}
+          json.dump({"version": v, "notes": open(f"{tmp}/notes.md", encoding="utf-8").read().strip(),
+                     "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                     "platforms": {k: p for k in ("darwin-aarch64", "darwin-x86_64", "darwin-universal")}},
+                    open("out/latest.json", "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+          print("Podpis sedí s klíčem v aplikaci.")
+          PY
+
+      - name: Zkušební sestavení
+        if: ${{ !inputs.vydat }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: Evidence-modelu-zkusebni
+          path: out/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Vydat
+        if: ${{ inputs.vydat }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" \
+            "out/Evidence-modelu_${VERSION}_universal.dmg" "out/Evidence-modelu_${VERSION}_universal.app.tar.gz" out/latest.json \
+            --title "Evidence modelů $VERSION" --notes-file "$RUNNER_TEMP/release.md"
